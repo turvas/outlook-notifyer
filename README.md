@@ -1,0 +1,46 @@
+# Outlook Notifier
+
+A small macOS menu-bar app that shows upcoming Microsoft Outlook meetings as a yellow banner at the top of **every attached display**. Outlook's own reminder appears on only one display.
+
+- The banner appears 15 min before a meeting starts, with a sound and a live countdown. It still appears for a meeting that started up to 5 min ago.
+- Banner buttons:
+  - **Join**: opens the Teams, Zoom, Meet or Webex link, if the meeting has one.
+  - **Snooze**: 5 min, 15 min, or until 2 min before the start.
+  - **Dismiss**: closes the banner.
+- The menu-bar bell lists the meetings in the next 24 hours. Clicking a meeting that has a video icon opens its join link.
+
+## Requirements
+
+- macOS 14 or later, with the Xcode command line tools installed.
+- **Legacy Outlook for Mac**. New Outlook doesn't support AppleScript; it still answers, but returns stale data. To switch, turn off the "New Outlook" toggle in Outlook.
+
+## Build and run
+
+```sh
+./build.sh
+open OutlookNotifier.app
+```
+
+On the first run, macOS asks whether the app may control Microsoft Outlook. Allow it. You can change this later in System Settings → Privacy & Security → Automation.
+
+Launch the app with `open` as shown above. Running it with `swift run` or from Xcode skips the Info.plist, and macOS won't show the permission prompt.
+
+## How it works
+
+The app reads Outlook's local calendar via AppleScript, run through `osascript`:
+
+- **One-off meetings** (including moved occurrences of a recurring series) are read every 60 s, and also whenever you open the menu.
+- **Recurring series rules** are read every 15 min, because that read is slow (~12 s). Outlook only returns the first meeting of each series, so the app works out the upcoming dates itself from the series rule. It skips occurrences that were deleted or moved.
+
+## Limitations
+
+- Works only with Legacy Outlook, which Microsoft is phasing out. The long-term alternative is the Microsoft Graph API.
+- Outlook must be running. The app never launches it.
+- Only calendars named "Calendar" are read; other calendars in the mailbox, such as per-person calendars, are ignored.
+- Changes to a recurring series can take up to 15 min to show up.
+- Declined meetings aren't filtered out, because AppleScript doesn't expose your response.
+- Recurring dates are calculated with weeks starting on Sunday and in the Mac's local time zone. Series organized in other time zones may be off around midnight or daylight-saving changes.
+- Each read keeps Outlook busy for a few seconds, because Outlook scans the whole calendar on every query.
+- All-day events are listed in the menu but don't trigger a banner.
+- The app doesn't start at login; add it under System Settings → General → Login Items.
+- Outlook's own reminder still pops up as well; you can turn it off in Outlook.

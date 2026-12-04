@@ -1,0 +1,4 @@
+.build/
+.swiftpm/
+OutlookNotifier.app/
+.DS_Store

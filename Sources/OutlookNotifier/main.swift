@@ -1,0 +1,505 @@
+import AppKit
+import SwiftUI
+
+let leadTime: TimeInterval = 15 * 60     // show banner this long before start
+let lateGrace: TimeInterval = 5 * 60     // still show if meeting started this recently
+let seriesRefresh: TimeInterval = 15 * 60  // recurring-series rules are slow to fetch; cache them this long
+let joinHosts = ["teams.microsoft.com", "teams.live.com", "zoom.us", "meet.google.com", "webex.com"]
+
+struct Meeting {
+    let key: String
+    let title: String
+    let start: Date
+    let location: String?
+    let joinURL: URL?
+    let isAllDay: Bool
+}
+
+// MARK: - Outlook (classic, AppleScript)
+
+// Only calendars with this name are read; per-person calendars in the mailbox are ignored.
+let calendarName = "Calendar"
+
+let scriptHelpers = #"""
+on pad(n)
+    return text -2 thru -1 of ("0" & (n as string))
+end pad
+on fmt(d)
+    return ((year of d) as string) & "-" & pad(month of d as integer) & "-" & pad(day of d) & " " & pad(hours of d) & ":" & pad(minutes of d) & ":" & pad(seconds of d)
+end fmt
+on safe(v)
+    if v is missing value then return ""
+    try
+        return v as string
+    on error
+        return ""
+    end try
+end safe
+on bodyText(e)
+    set b to ""
+    try
+        -- HTML content: plain text content drops hyperlinks such as the Teams join URL
+        tell application "Microsoft Outlook" to set b to content of e
+    end try
+    if b is missing value then set b to ""
+    if (count of b) > 20000 then set b to text 1 thru 20000 of b
+    return b
+end bodyText
+set fs to ASCII character 30
+set rs to ASCII character 29
+
+"""#
+
+// Non-recurring events (incl. moved occurrences of a series) starting in the window.
+let singlesScript = scriptHelpers + #"""
+tell application "Microsoft Outlook"
+    set t0 to (current date) - 5 * minutes
+    set t1 to (current date) + 24 * hours
+    set out to ""
+    repeat with c in (every calendar whose name is "\#(calendarName)")
+        set evs to (every calendar event of c whose is recurring is false and start time >= t0 and start time <= t1)
+        repeat with e in evs
+            set out to out & my safe(id of e) & fs & my fmt(start time of e) & fs & my safe(all day flag of e) & fs & my safe(subject of e) & fs & my safe(location of e) & fs & my bodyText(e) & rs
+        end repeat
+    end repeat
+    return out
+end tell
+"""#
+
+// Recurrence rule of every series master. Outlook returns only the master (start = first
+// occurrence), so occurrences are computed in Swift. Bulk property gets: per-event access is ~10x slower.
+let rulesScript = scriptHelpers + #"""
+tell application "Microsoft Outlook"
+    set out to ""
+    repeat with c in (every calendar whose name is "\#(calendarName)")
+        set q to a reference to (every calendar event of c whose is recurring is true)
+        set ids to id of q
+        set sts to start time of q
+        set ads to all day flag of q
+        set rcs to recurrence of q
+        repeat with i from 1 to count of ids
+            set r to item i of rcs
+            set k to ""
+            set t to recurrence type of r
+            if t is daily then set k to "daily"
+            if t is weekly then set k to "weekly"
+            if t is absolute monthly then set k to "absMonthly"
+            if t is relative monthly then set k to "relMonthly"
+            if t is absolute yearly then set k to "absYearly"
+            if t is relative yearly then set k to "relYearly"
+            set dw to ""
+            try
+                set w to days of week of r
+                repeat with v in {sunday of w, monday of w, tuesday of w, wednesday of w, thursday of w, friday of w, saturday of w}
+                    if contents of v then
+                        set dw to dw & "1"
+                    else
+                        set dw to dw & "0"
+                    end if
+                end repeat
+            end try
+            set dom to 0
+            try
+                set dom to day of month of r
+            end try
+            set ord to 0
+            try
+                set ord to ordinal of r
+            end try
+            set mon to 0
+            try
+                set mon to month number of r
+            end try
+            set ed to end date of r
+            set et to ""
+            set edata to ""
+            if end type of ed is end date type then
+                set et to "date"
+                set edata to my fmt(data of ed)
+            else if end type of ed is end numbered type then
+                set et to "count"
+                set edata to (data of ed) as string
+            end if
+            set out to out & (item i of ids) & fs & my fmt(item i of sts) & fs & my safe(item i of ads) & fs & k & fs & (occurrence interval of r) & fs & dw & fs & dom & fs & ord & fs & mon & fs & et & fs & edata & rs
+        end repeat
+    end repeat
+    return out
+end tell
+"""#
+
+// Display details of the given series masters (only those with upcoming occurrences).
+func detailsScript(ids: [String]) -> String {
+    scriptHelpers + """
+    tell application "Microsoft Outlook"
+        set out to ""
+        repeat with i in {\(ids.joined(separator: ", "))}
+            set e to calendar event id i
+            set ics to ""
+            try
+                set ics to my safe(icalendar data of e)
+            end try
+            set out to out & i & fs & my safe(subject of e) & fs & my safe(location of e) & fs & my bodyText(e) & fs & ics & rs
+        end repeat
+        return out
+    end tell
+    """
+}
+
+/// Runs an AppleScript via osascript and returns the records (split on ASCII 29) and their fields (ASCII 30).
+func runOutlookScript(_ script: String) -> (records: [[String]], error: String?) {
+    guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Outlook").isEmpty else {
+        return ([], "Outlook is not running")
+    }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    proc.arguments = ["-"]
+    let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+    proc.standardInput = inPipe; proc.standardOutput = outPipe; proc.standardError = errPipe
+    do { try proc.run() } catch { return ([], "osascript failed: \(error.localizedDescription)") }
+    inPipe.fileHandleForWriting.write(script.data(using: .utf8)!)
+    inPipe.fileHandleForWriting.closeFile()
+    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    guard proc.terminationStatus == 0 else {
+        let msg = String(decoding: errData, as: UTF8.self)
+        return ([], msg.contains("-1743") ? "Automation permission denied (System Settings → Privacy → Automation)"
+                                         : "Outlook error: \(msg.prefix(120))")
+    }
+    let records = String(decoding: outData, as: UTF8.self).split(separator: "\u{1D}").map {
+        $0.split(separator: "\u{1E}", omittingEmptySubsequences: false).map(String.init)
+    }
+    return (records, nil)
+}
+
+let scriptDateFormat: DateFormatter = {
+    let fmt = DateFormatter()
+    fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    return fmt
+}()
+
+func joinLink(in text: String) -> URL? {
+    let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    let links = detector?.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { $0.url } ?? []
+    return links.first { u in joinHosts.contains { (u.host ?? "").hasSuffix($0) } }
+}
+
+func fetchOutlookEvents() -> (events: [Meeting], error: String?) {
+    let r = runOutlookScript(singlesScript)
+    if let e = r.error { return ([], e) }
+    var result: [Meeting] = []
+    for f in r.records {
+        guard f.count >= 6, let start = scriptDateFormat.date(from: f[1]) else { continue }
+        result.append(Meeting(key: "\(f[0])|\(start.timeIntervalSince1970)", title: f[3].isEmpty ? "(No title)" : f[3],
+                              start: start, location: f[4], joinURL: joinLink(in: f[4] + "\n" + f[5]), isAllDay: f[2] == "true"))
+    }
+    return (result, nil)
+}
+
+/// A recurring series (Outlook master event) and its recurrence rule, in Outlook's terms.
+struct Series {
+    enum Kind: String { case daily, weekly, absMonthly, relMonthly, absYearly, relYearly }
+    let id: String
+    let start: Date          // first occurrence; its time of day applies to all occurrences
+    let isAllDay: Bool
+    let kind: Kind
+    let interval: Int
+    let weekdays: [Int]      // Calendar weekday numbers, 1 = Sunday
+    let dayOfMonth: Int
+    let ordinal: Int         // 1...4, 5 = last
+    let month: Int
+    let until: Date?         // last day an occurrence may fall on
+    let count: Int?
+    var title = "", location = "", joinURL: URL?
+    var exdates: Set<String> = []  // "yyyyMMdd" of deleted or moved occurrences
+
+    static let dayKey: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "yyyyMMdd"
+        return fmt
+    }()
+
+    /// Occurrence start times within [lo, hi], excluding exdates.
+    func occurrences(from lo: Date, to hi: Date) -> [Date] {
+        let cal = Calendar.current
+        let day0 = cal.startOfDay(for: start)
+        let time = cal.dateComponents([.hour, .minute, .second], from: start)
+        let step = max(1, interval)
+        let comps = cal.dateComponents([.year, .month, .weekday], from: day0)
+        let week0 = cal.date(byAdding: .day, value: 1 - comps.weekday!, to: day0)!  // Sunday (WKST=SU)
+        let month0 = cal.date(from: DateComponents(year: comps.year, month: comps.month, day: 1))!
+
+        // Days in the month starting at `first`: the absolute day, or the ordinal-th matching weekday.
+        func monthDay(_ first: Date, absolute: Bool) -> Date? {
+            let days = cal.range(of: .day, in: .month, for: first)!.count
+            if absolute { return cal.date(byAdding: .day, value: min(dayOfMonth, days) - 1, to: first) }
+            let matches = (0..<days).map { cal.date(byAdding: .day, value: $0, to: first)! }
+                .filter { weekdays.contains(cal.component(.weekday, from: $0)) }
+            return ordinal >= 5 ? matches.last : matches.dropFirst(max(0, ordinal - 1)).first
+        }
+
+        var result: [Date] = []
+        var n = 0
+        // Walk periods (day/week/month/year × interval) from the series start; each yields candidate days.
+        for p in 0... {
+            let base: Date
+            var days: [Date?]
+            switch kind {
+            case .daily:
+                base = cal.date(byAdding: .day, value: p * step, to: day0)!
+                days = [base]
+            case .weekly:
+                base = cal.date(byAdding: .day, value: 7 * p * step, to: week0)!
+                days = weekdays.sorted().map { cal.date(byAdding: .day, value: $0 - 1, to: base) }
+            case .absMonthly, .relMonthly:
+                base = cal.date(byAdding: .month, value: p * step, to: month0)!
+                days = [monthDay(base, absolute: kind == .absMonthly)]
+            case .absYearly, .relYearly:
+                base = cal.date(from: DateComponents(year: comps.year! + p * step, month: month > 0 ? month : comps.month, day: 1))!
+                days = [monthDay(base, absolute: kind == .absYearly)]
+            }
+            if base > hi { break }
+            for case let d? in days where d >= day0 {
+                if let until, d > until { return result }
+                n += 1
+                if let count, n > count { return result }
+                guard let t = cal.date(bySettingHour: time.hour!, minute: time.minute!, second: time.second!, of: d) else { continue }
+                if t > hi { return result }
+                if t >= lo && !exdates.contains(Series.dayKey.string(from: d)) { result.append(t) }
+            }
+        }
+        return result
+    }
+
+    func meetings(from lo: Date, to hi: Date) -> [Meeting] {
+        occurrences(from: lo, to: hi).map {
+            Meeting(key: "\(id)|\($0.timeIntervalSince1970)", title: title.isEmpty ? "(No title)" : title,
+                    start: $0, location: location, joinURL: joinURL, isAllDay: isAllDay)
+        }
+    }
+}
+
+/// Fetches series masters that have an occurrence in [now - lateGrace, now + 2 days], with display details.
+/// The 2-day horizon covers the 24h menu window for the whole `seriesRefresh` cache lifetime.
+func fetchSeries() -> (series: [Series], error: String?) {
+    let r = runOutlookScript(rulesScript)
+    if let e = r.error { return ([], e) }
+    let now = Date()
+    var byID: [String: Series] = [:]
+    for f in r.records {
+        guard f.count >= 11, let start = scriptDateFormat.date(from: f[1]), let kind = Series.Kind(rawValue: f[3]) else { continue }
+        let weekdays = f[5].enumerated().filter { $0.element == "1" }.map { $0.offset + 1 }
+        let s = Series(id: f[0], start: start, isAllDay: f[2] == "true", kind: kind, interval: Int(f[4]) ?? 1,
+                       weekdays: weekdays, dayOfMonth: Int(f[6]) ?? 1, ordinal: Int(f[7]) ?? 1, month: Int(f[8]) ?? 0,
+                       until: f[9] == "date" ? scriptDateFormat.date(from: f[10]) : nil,
+                       count: f[9] == "count" ? Int(f[10]) : nil)
+        if !s.occurrences(from: now - lateGrace, to: now + 2 * 86400).isEmpty { byID[s.id] = s }
+    }
+    guard !byID.isEmpty else { return ([], nil) }
+    let d = runOutlookScript(detailsScript(ids: Array(byID.keys)))
+    if let e = d.error { return ([], e) }
+    for f in d.records where f.count >= 5 {
+        guard var s = byID[f[0]] else { continue }
+        s.title = f[1]
+        s.location = f[2]
+        s.joinURL = joinLink(in: f[2] + "\n" + f[3])
+        // EXDATE lists both deleted and moved occurrences; moved ones arrive as single events.
+        let ics = f[4].replacingOccurrences(of: "\r\n ", with: "").replacingOccurrences(of: "\n ", with: "")
+        for line in ics.split(whereSeparator: \.isNewline) where line.hasPrefix("EXDATE") {
+            for v in line.split(separator: ":").last?.split(separator: ",") ?? [] { s.exdates.insert(String(v.prefix(8))) }
+        }
+        byID[s.id] = s
+    }
+    return (Array(byID.values), nil)
+}
+
+struct BannerView: View {
+    let meeting: Meeting
+    let onJoin: () -> Void
+    let onSnooze: (Date) -> Void   // date when the banner should reappear
+    let onDismiss: () -> Void
+
+    private func countdown(_ now: Date) -> String {
+        let s = Int(meeting.start.timeIntervalSince(now))
+        if s > 0 { return String(format: "Starts in %d:%02d", s / 60, s % 60) }
+        return "Started \(max(1, -s / 60)) min ago"
+    }
+
+    var body: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(meeting.title).font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                let time = meeting.start.formatted(date: .omitted, time: .shortened)
+                let loc = meeting.joinURL == nil ? meeting.location ?? "" : ""
+                Text(loc.isEmpty ? time : "\(time) · \(loc)")
+                    .font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                Text(countdown(ctx.date)).font(.system(size: 26, weight: .bold)).monospacedDigit().lineLimit(1)
+            }
+            .fixedSize()
+            if meeting.joinURL != nil {
+                Button("Join", action: onJoin).buttonStyle(.borderedProminent)
+            }
+            Menu("Snooze") {
+                Button("5 min") { onSnooze(.now + 5 * 60) }
+                Button("15 min") { onSnooze(.now + 15 * 60) }
+                // Only offered while "2 min before start" is still in the future.
+                if meeting.start - 2 * 60 > .now {
+                    Button("Until 2 min before start") { onSnooze(meeting.start - 2 * 60) }
+                }
+            }
+            .fixedSize()
+            Button("Dismiss", action: onDismiss)
+        }
+        .padding(.horizontal, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.yellow, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.black.opacity(0.15)))
+        .environment(\.colorScheme, .light)  // keep text and controls readable on yellow in Dark Mode
+    }
+}
+
+final class OverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    var cache: [Meeting] = []
+    var lastError: String?
+    var shown = Set<String>()
+    var panels: [OverlayPanel] = []
+    var current: Meeting?
+    var statusItem: NSStatusItem!
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.image = NSImage(systemSymbolName: "bell.badge", accessibilityDescription: "Outlook Notifier")
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            if let m = self?.current { self?.present(m) }
+        }
+
+        refresh()
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in self.refresh() }
+        Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in self.tick() }
+    }
+
+    var refreshing = false
+    var series: [Series] = []
+    var seriesFetched = Date.distantPast
+    func refresh() {
+        guard !refreshing else { return }
+        refreshing = true
+        let needSeries = Date().timeIntervalSince(seriesFetched) > seriesRefresh
+        let known = series
+        DispatchQueue.global().async {
+            let s = needSeries ? fetchSeries() : (series: known, error: nil)
+            let r = fetchOutlookEvents()
+            let now = Date()
+            let recurring = s.series.flatMap { $0.meetings(from: now - lateGrace, to: now + 24 * 3600) }
+            DispatchQueue.main.async {
+                self.refreshing = false
+                if needSeries && s.error == nil { self.series = s.series; self.seriesFetched = now }
+                self.lastError = s.error ?? r.error
+                if self.lastError == nil { self.cache = (r.events + recurring).sorted { $0.start < $1.start } }
+                self.tick()
+            }
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refresh()
+        menu.removeAllItems()
+        func label(_ t: String) {
+            let i = NSMenuItem(title: t, action: nil, keyEquivalent: "")
+            i.isEnabled = false
+            menu.addItem(i)
+        }
+        label("Next 24 hours")
+        if let e = lastError { label(e) }
+        let now = Date()
+        let upcoming = cache.filter { $0.start >= now }
+        if upcoming.isEmpty && lastError == nil { label("No events") }
+        for m in upcoming {
+            let day = Calendar.current.isDateInToday(m.start) ? "" : m.start.formatted(.dateTime.weekday(.abbreviated)) + " "
+            let when = m.isAllDay ? "All day" : day + m.start.formatted(date: .omitted, time: .shortened)
+            let item = NSMenuItem(title: "\(when)  \(m.title)", action: #selector(openEvent(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = m.joinURL
+            if m.joinURL != nil { item.image = NSImage(systemSymbolName: "video", accessibilityDescription: "Join") }
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Test Notification", action: #selector(test), keyEquivalent: "t").target = self
+        menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+
+    @objc func openEvent(_ item: NSMenuItem) {
+        if let u = item.representedObject as? URL { NSWorkspace.shared.open(u) }
+    }
+
+    @objc func test() {
+        present(Meeting(key: "test-\(Date().timeIntervalSince1970)", title: "Test meeting",
+                        start: Date().addingTimeInterval(180), location: "Room 1", joinURL: nil, isAllDay: false))
+    }
+
+    func tick() {
+        guard current == nil else { return }
+        let now = Date()
+        let next = cache.first {
+            !$0.isAllDay && !shown.contains($0.key) && $0.start <= now + leadTime && $0.start >= now - lateGrace
+        }
+        if let m = next { shown.insert(m.key); present(m); NSSound(named: "Glass")?.play() }
+    }
+
+    func present(_ m: Meeting) {
+        closePanels()
+        current = m
+        for screen in NSScreen.screens {
+            let w = min(720, screen.frame.width - 40), h: CGFloat = 76
+            let frame = NSRect(x: screen.frame.midX - w / 2, y: screen.visibleFrame.maxY - h - 8, width: w, height: h)
+            let p = OverlayPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                                 backing: .buffered, defer: false)
+            p.level = .screenSaver
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
+            p.isReleasedWhenClosed = false
+            p.contentView = NSHostingView(rootView: BannerView(
+                meeting: m,
+                onJoin: { [weak self] in if let u = m.joinURL { NSWorkspace.shared.open(u) }; self?.dismiss() },
+                onSnooze: { [weak self] in self?.snooze(m, until: $0) },
+                onDismiss: { [weak self] in self?.dismiss() }))
+            p.orderFrontRegardless()
+            panels.append(p)
+        }
+    }
+
+    func closePanels() { panels.forEach { $0.close() }; panels = [] }
+
+    func dismiss() { closePanels(); current = nil }
+
+    func snooze(_ m: Meeting, until: Date) {
+        dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + until.timeIntervalSinceNow) { [weak self] in
+            guard let self else { return }
+            // Re-show directly: tick() would skip it once it started more than lateGrace ago.
+            if self.current == nil { self.present(m); NSSound(named: "Glass")?.play() }
+            else { self.shown.remove(m.key) }  // another banner is up; let tick() show it afterwards
+        }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
