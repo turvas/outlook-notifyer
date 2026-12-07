@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build OutlookNotifier.app (run on macOS 14+ with Xcode command line tools)
 set -euo pipefail
+VERSION="${VERSION:-0.0.0-dev}"   # set by the release workflow from the git tag
 cd "$(dirname "$0")"
 swift build -c release
 APP=OutlookNotifier.app
@@ -14,7 +15,8 @@ cat > "$APP/Contents/Info.plist" <<PL
   <key>CFBundleName</key><string>OutlookNotifier</string>
   <key>CFBundleExecutable</key><string>OutlookNotifier</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Reads upcoming meetings from Outlook to show them on every display.</string>

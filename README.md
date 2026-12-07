@@ -14,6 +14,30 @@ A small macOS menu-bar app that shows upcoming Microsoft Outlook meetings as a y
 - macOS 14 or later, with the Xcode command line tools installed.
 - **Legacy Outlook for Mac**. New Outlook doesn't support AppleScript; it still answers, but returns stale data. To switch, turn off the "New Outlook" toggle in Outlook. The app detects New Outlook mode and says so in the menu instead of showing stale meetings.
 
+## Install (Apple Silicon Macs)
+
+1. Download `OutlookNotifier-arm64.zip` from the [latest release](https://github.com/turvas/outlook-notifyer/releases/latest) and unzip it.
+2. Move `OutlookNotifier.app` to `/Applications`.
+3. Open the app. It isn't notarized by Apple, so macOS blocks the first launch:
+   - Go to System Settings → Privacy & Security, scroll down, click **Open Anyway** next to OutlookNotifier, and confirm.
+   - Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/OutlookNotifier.app`
+4. Allow it to control Microsoft Outlook when asked.
+
+The app shows a bell in the menu bar; it has no Dock icon.
+
+## Releasing
+
+Push a version tag to publish a release:
+
+```sh
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+The [Release workflow](.github/workflows/release.yml) builds the app on an Apple Silicon GitHub runner, sets the app version from the tag, and attaches `OutlookNotifier-arm64.zip` to a new GitHub Release.
+
+To build the package locally, run `./package.sh`. It writes `dist/OutlookNotifier-arm64.zip`, which is not committed.
+
 ## Build and run
 
 ```sh

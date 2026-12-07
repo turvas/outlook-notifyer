@@ -1,0 +1,28 @@
+# Push a version tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) to build the app
+# and publish a GitHub Release with OutlookNotifier-arm64.zip attached.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15   # Apple Silicon (arm64)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and package
+        run: VERSION="${GITHUB_REF_NAME#v}" ./package.sh
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/OutlookNotifier-arm64.zip \
+            --title "Outlook Notifier $GITHUB_REF_NAME" \
+            --generate-notes \
+            --notes "For Apple Silicon Macs (macOS 14+) with Legacy Outlook. The app is not notarized: on first launch use System Settings → Privacy & Security → Open Anyway. See the README for details."
