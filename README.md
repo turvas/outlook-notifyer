@@ -12,7 +12,7 @@ A small macOS menu-bar app that shows upcoming Microsoft Outlook meetings as a y
 ## Requirements
 
 - macOS 14 or later, with the Xcode command line tools installed.
-- **Legacy Outlook for Mac**. New Outlook doesn't support AppleScript; it still answers, but returns stale data. To switch, turn off the "New Outlook" toggle in Outlook.
+- **Legacy Outlook for Mac**. New Outlook doesn't support AppleScript; it still answers, but returns stale data. To switch, turn off the "New Outlook" toggle in Outlook. The app detects New Outlook mode and says so in the menu instead of showing stale meetings.
 
 ## Build and run
 

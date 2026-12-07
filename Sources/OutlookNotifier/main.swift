@@ -50,7 +50,9 @@ set rs to ASCII character 29
 
 """#
 
-// Non-recurring events (incl. moved occurrences of a series) starting in the window.
+// Non-recurring events (incl. moved occurrences of a series) starting in the window, plus
+// "EXC" records (master id, original time) for series occurrences that were moved away from
+// a slot in the window: EXDATE does not reliably list moved occurrences.
 let singlesScript = scriptHelpers + #"""
 tell application "Microsoft Outlook"
     set t0 to (current date) - 5 * minutes
@@ -60,6 +62,12 @@ tell application "Microsoft Outlook"
         set evs to (every calendar event of c whose is recurring is false and start time >= t0 and start time <= t1)
         repeat with e in evs
             set out to out & my safe(id of e) & fs & my fmt(start time of e) & fs & my safe(all day flag of e) & fs & my safe(subject of e) & fs & my safe(location of e) & fs & my bodyText(e) & rs
+        end repeat
+        set exs to (every calendar event of c whose is occurrence is true and recurrence id >= t0 and recurrence id <= t1)
+        repeat with e in exs
+            try
+                set out to out & "EXC" & fs & (id of master of e) & fs & my fmt(recurrence id of e) & rs
+            end try
         end repeat
     end repeat
     return out
@@ -145,10 +153,29 @@ func detailsScript(ids: [String]) -> String {
     """
 }
 
+/// New Outlook still answers AppleScript, but from the stale legacy database.
+/// The mode is in Outlook's sandboxed preferences; `defaults` resolves the container via cfprefsd,
+/// which avoids the "access data from other apps" prompt that reading the plist directly would trigger.
+func isNewOutlook() -> Bool {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+    proc.arguments = ["read", "com.microsoft.Outlook", "IsRunningNewOutlook"]
+    let out = Pipe()
+    proc.standardOutput = out
+    proc.standardError = FileHandle.nullDevice
+    guard (try? proc.run()) != nil else { return false }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+}
+
 /// Runs an AppleScript via osascript and returns the records (split on ASCII 29) and their fields (ASCII 30).
 func runOutlookScript(_ script: String) -> (records: [[String]], error: String?) {
     guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Outlook").isEmpty else {
         return ([], "Outlook is not running")
+    }
+    if isNewOutlook() {
+        return ([], "New Outlook is not supported – switch Outlook to Legacy mode")
     }
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -184,16 +211,22 @@ func joinLink(in text: String) -> URL? {
     return links.first { u in joinHosts.contains { (u.host ?? "").hasSuffix($0) } }
 }
 
-func fetchOutlookEvents() -> (events: [Meeting], error: String?) {
+/// Returns single events, plus the keys (same format as `Series.meetings`) of moved series occurrences.
+func fetchOutlookEvents() -> (events: [Meeting], movedKeys: Set<String>, error: String?) {
     let r = runOutlookScript(singlesScript)
-    if let e = r.error { return ([], e) }
+    if let e = r.error { return ([], [], e) }
     var result: [Meeting] = []
+    var moved = Set<String>()
     for f in r.records {
+        if f.count == 3, f[0] == "EXC", let original = scriptDateFormat.date(from: f[2]) {
+            moved.insert("\(f[1])|\(original.timeIntervalSince1970)")
+            continue
+        }
         guard f.count >= 6, let start = scriptDateFormat.date(from: f[1]) else { continue }
         result.append(Meeting(key: "\(f[0])|\(start.timeIntervalSince1970)", title: f[3].isEmpty ? "(No title)" : f[3],
                               start: start, location: f[4], joinURL: joinLink(in: f[4] + "\n" + f[5]), isAllDay: f[2] == "true"))
     }
-    return (result, nil)
+    return (result, moved, nil)
 }
 
 /// A recurring series (Outlook master event) and its recurrence rule, in Outlook's terms.
@@ -416,6 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let r = fetchOutlookEvents()
             let now = Date()
             let recurring = s.series.flatMap { $0.meetings(from: now - lateGrace, to: now + 24 * 3600) }
+                .filter { !r.movedKeys.contains($0.key) }
             DispatchQueue.main.async {
                 self.refreshing = false
                 if needSeries && s.error == nil { self.series = s.series; self.seriesFetched = now }
