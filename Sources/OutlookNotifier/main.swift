@@ -487,6 +487,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if UserDefaults.standard.bool(forKey: "ShowTestNotification") {
             menu.addItem(withTitle: "Test Notification", action: #selector(test), keyEquivalent: "t").target = self
         }
+        // Set from the release tag by build.sh; missing when run without the app bundle (swift run / Xcode)
+        label("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")")
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
