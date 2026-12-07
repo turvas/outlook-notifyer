@@ -356,9 +356,15 @@ struct BannerView: View {
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            // Yellow before the start, red once the meeting has started.
+            // Yellow before the start, fading yellow↔red pulse in the last minute, red once started.
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                RoundedRectangle(cornerRadius: 16).fill(ctx.date >= meeting.start ? Color.red : .yellow)
+                let blinking = ctx.date >= meeting.start - 60 && ctx.date < meeting.start
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !blinking)) { anim in
+                    // 0...1 sine wave with a 1 s period
+                    let phase = blinking ? (1 - cos(anim.date.timeIntervalSinceReferenceDate * 2 * .pi)) / 2 : 0
+                    RoundedRectangle(cornerRadius: 16).fill(ctx.date >= meeting.start ? Color.red : .yellow)
+                        .overlay(RoundedRectangle(cornerRadius: 16).fill(Color.red.opacity(phase)))
+                }
             }
         }
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(.black.opacity(0.15)))
