@@ -1,6 +1,6 @@
 # Outlook Notifier
 
-A small macOS menu-bar app that shows upcoming Microsoft Outlook meetings as a yellow banner at the top of **every attached display**. Outlook's own reminder appears on only one display.
+A small macOS menu-bar app that shows upcoming Microsoft Outlook meetings as a yellow banner (red once the meeting has started) at the top of **every attached display**. Outlook's own reminder appears on only one display.
 
 - The banner appears 15 min before a meeting starts, with a sound and a live countdown. It still appears for a meeting that started up to 5 min ago.
 - Banner buttons:

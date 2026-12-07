@@ -355,9 +355,14 @@ struct BannerView: View {
         }
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.yellow, in: RoundedRectangle(cornerRadius: 16))
+        .background {
+            // Yellow before the start, red once the meeting has started.
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                RoundedRectangle(cornerRadius: 16).fill(ctx.date >= meeting.start ? Color.red : .yellow)
+            }
+        }
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(.black.opacity(0.15)))
-        .environment(\.colorScheme, .light)  // keep text and controls readable on yellow in Dark Mode
+        .environment(\.colorScheme, .light)  // keep text and controls readable on yellow/red in Dark Mode
     }
 }
 
