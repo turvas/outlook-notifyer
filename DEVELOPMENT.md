@@ -41,15 +41,36 @@ The app reads Outlook's local calendar via AppleScript, run through `osascript`:
 
 - **One-off meetings** are read every 60 s, and also whenever you open the menu. A single meeting moved out of a recurring series counts as a one-off meeting. The same read also fetches the original times of moved occurrences, so those slots are dropped from the series.
 - **Recurring series rules** are read every 15 min (`seriesRefresh`), because that read is slow (~12 s). Outlook only returns the first meeting of each series, so the app works out the upcoming dates itself from the series rule. It also skips the dates listed as removed in the series' iCalendar data (EXDATE).
-- **New Outlook detection:** before each read the app checks Outlook's `IsRunningNewOutlook` setting via `/usr/bin/defaults`. New Outlook still answers AppleScript, but from a stale local database. `defaults` reads Outlook's sandboxed preferences without triggering macOS's "access data from other apps" prompt.
+- **New Outlook detection:** before each read the app checks Outlook's `IsRunningNewOutlook` setting via `/usr/bin/defaults`. New Outlook still answers AppleScript, but from a stale local database, so in that mode the app uses Microsoft Graph instead (see below). `defaults` reads Outlook's sandboxed preferences without triggering macOS's "access data from other apps" prompt.
 
 Outlook's `get occurrence of` command is deliberately not used: it creates an exception (a modified copy of the meeting) in the calendar.
 
+## Microsoft Graph (New Outlook)
+
+When Outlook runs in New Outlook mode, the app reads the calendar from Microsoft Graph instead of AppleScript (`Sources/OutlookNotifier/Graph.swift`). The mode is checked on every refresh, so switching Outlook's mode takes effect within a minute.
+
+- **Sign-in:** OAuth 2.0 authorization code flow with PKCE, opened in the default browser via `ASWebAuthenticationSession`, so an existing Microsoft 365 browser session is reused. The app is a public client and has no secret.
+- **Tokens:** the refresh token is stored in the login Keychain (service `local.outlook-notifier`). Access tokens are kept in memory only. If the refresh token expires or is revoked, the menu asks you to sign in again.
+- **Data:** `GET /me/calendarView` for the next 24 hours on the default calendar, every 60 s. Graph expands recurring meetings itself. Cancelled and declined meetings are skipped. The join link comes from `onlineMeeting.joinUrl`, falling back to links in the location and body.
+- Outlook doesn't need to be running in this mode.
+
+### Configuring the client ID
+
+Each user enters the IDs in the app: menu → **Settings…** (shown only in New Outlook mode) → Application (client) ID and Directory (tenant) ID → Save. That way one build works for any organization. The values are stored in the app's preferences (`GraphClientID`, `GraphTenantID`); changing them signs the user out, because a login only works with the app registration it was made for. The Settings window also shows the redirect URI and permission to pass on to the admin. The admin steps for the app registration are in the [README](README.md#new-outlook-one-time-setup-per-organization).
+
+The tenant ID can be the directory GUID, a domain such as `contoso.com`, or `organizations` (any work account; the default).
+
+For a build specific to one organization, you can instead set `builtInGraphClientID` and `builtInGraphTenantID` at the top of `Graph.swift`. They are used when nothing is entered in Settings. Client and tenant IDs are not secrets.
+
+Without a client ID, New Outlook mode shows "Microsoft Graph client ID not configured" in the menu.
+
+The Keychain entry is tied to the app's ad-hoc signature. After installing a new version, macOS may ask once whether OutlookNotifier may use its saved Keychain item; choose **Always Allow**.
+
 ## Technical limitations
 
-- Legacy Outlook is being phased out. The long-term alternative is the Microsoft Graph API, which expands recurring meetings itself and exposes your response to invitations, but needs an Azure app registration and sign-in.
+- Legacy Outlook is being phased out; Graph mode is the long-term path.
 - Each AppleScript query makes Outlook scan the whole calendar, so a read takes several seconds: ~5–6 s per minute for one-off meetings, ~12 s every 15 min for series.
-- Recurring dates are calculated with weeks starting on Sunday and in the Mac's local time zone.
+- Recurring dates are calculated with weeks starting on Sunday and in the Mac's local time zone (Legacy mode only).
 
 ## Releasing
 

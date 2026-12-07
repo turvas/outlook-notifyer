@@ -174,9 +174,6 @@ func runOutlookScript(_ script: String) -> (records: [[String]], error: String?)
     guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Outlook").isEmpty else {
         return ([], "Outlook is not running")
     }
-    if isNewOutlook() {
-        return ([], "New Outlook is not supported – switch Outlook to Legacy mode")
-    }
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     proc.arguments = ["-"]
@@ -420,6 +417,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
+        // No visible menu bar for this app, but key equivalents (⌘C/⌘V/⌘X/⌘A/⌘Z) in the
+        // Settings text fields are only delivered through the main menu.
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let mainMenu = NSMenu()
+        let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        editItem.submenu = edit
+        mainMenu.addItem(editItem)
+        NSApp.mainMenu = mainMenu
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "bell.badge", accessibilityDescription: "Outlook Notifier")
         let menu = NSMenu()
@@ -439,12 +452,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var refreshing = false
     var series: [Series] = []
     var seriesFetched = Date.distantPast
+    var usingGraph = false   // last refresh went through Microsoft Graph (New Outlook mode)
     func refresh() {
         guard !refreshing else { return }
         refreshing = true
         let needSeries = Date().timeIntervalSince(seriesFetched) > seriesRefresh
         let known = series
         DispatchQueue.global().async {
+            // New Outlook has no usable AppleScript data; read the calendar from Microsoft Graph instead.
+            if isNewOutlook() {
+                DispatchQueue.main.async { self.refreshFromGraph() }
+                return
+            }
             let s = needSeries ? fetchSeries() : (series: known, error: nil)
             let r = fetchOutlookEvents()
             let now = Date()
@@ -452,11 +471,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 .filter { !r.movedKeys.contains($0.key) }
             DispatchQueue.main.async {
                 self.refreshing = false
+                self.usingGraph = false
                 if needSeries && s.error == nil { self.series = s.series; self.seriesFetched = now }
                 self.lastError = s.error ?? r.error
                 if self.lastError == nil { self.cache = (r.events + recurring).sorted { $0.start < $1.start } }
                 self.tick()
             }
+        }
+    }
+
+    func refreshFromGraph() {
+        Task {
+            let now = Date()
+            do {
+                cache = try await GraphClient.shared.meetings(from: now - lateGrace, to: now + 24 * 3600).sorted { $0.start < $1.start }
+                lastError = nil
+            } catch {
+                lastError = error.localizedDescription
+            }
+            refreshing = false
+            usingGraph = true
+            tick()
         }
     }
 
@@ -483,6 +518,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item)
         }
         menu.addItem(.separator())
+        if usingGraph {
+            if TokenStore.load() == nil {
+                menu.addItem(withTitle: "Sign in to Microsoft 365…", action: #selector(graphSignIn), keyEquivalent: "").target = self
+            } else {
+                menu.addItem(withTitle: "Sign out of Microsoft 365", action: #selector(graphSignOut), keyEquivalent: "").target = self
+            }
+            // Settings only holds the Microsoft Graph IDs, so it's only useful in New Outlook mode
+            menu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",").target = self
+        }
         // Developer-only; enable per machine: defaults write local.outlook-notifier ShowTestNotification -bool YES
         if UserDefaults.standard.bool(forKey: "ShowTestNotification") {
             menu.addItem(withTitle: "Test Notification", action: #selector(test), keyEquivalent: "t").target = self
@@ -490,6 +534,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Set from the release tag by build.sh; missing when run without the app bundle (swift run / Xcode)
         label("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")")
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+
+    @objc func graphSignIn() {
+        Task { @MainActor in
+            do {
+                try await GraphSignIn.shared.signIn()
+                lastError = nil
+            } catch {
+                lastError = error.localizedDescription
+            }
+            refresh()
+        }
+    }
+
+    @objc func graphSignOut() {
+        Task { @MainActor in
+            await GraphClient.shared.signOut()
+            cache = []
+            refresh()
+        }
+    }
+
+    var settingsWindow: NSWindow?
+
+    @objc func openSettings() {
+        // Rebuild the view each time so it shows the currently saved values
+        let window = settingsWindow ?? NSWindow(contentRect: .zero, styleMask: [.titled, .closable],
+                                                backing: .buffered, defer: false)
+        window.title = "Outlook Notifier Settings"
+        window.isReleasedWhenClosed = false
+        window.contentViewController = NSHostingController(rootView: SettingsView(
+            onSave: { [weak self] idsChanged in
+                window.close()
+                guard let self else { return }
+                Task { @MainActor in
+                    if idsChanged { await GraphClient.shared.signOut(); self.cache = [] }
+                    self.refresh()
+                }
+            },
+            onCancel: { window.close() }))
+        settingsWindow = window
+        window.center()
+        NSApp.activate(ignoringOtherApps: true)   // menu-bar app: bring the window to the front
+        window.makeKeyAndOrderFront(nil)
     }
 
     @objc func openEvent(_ item: NSMenuItem) {
