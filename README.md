@@ -25,6 +25,21 @@ On the first run, macOS asks whether the app may control Microsoft Outlook. Allo
 
 Launch the app with `open` as shown above. Running it with `swift run` or from Xcode skips the Info.plist, and macOS won't show the permission prompt.
 
+## Test notification (developer option)
+
+The menu can show a **Test Notification** item, which displays a banner for a fake meeting that starts 3 minutes after you click. You can use it to check the banner on every display, the yellow↔red pulse in the last minute, and the red background once the meeting starts.
+
+The item is hidden by default. Turn it on or off per Mac:
+
+```sh
+# show
+defaults write local.outlook-notifier ShowTestNotification -bool YES
+# hide
+defaults delete local.outlook-notifier ShowTestNotification
+```
+
+The menu reads this setting each time it opens, so you don't need to restart the app.
+
 ## How it works
 
 The app reads Outlook's local calendar via AppleScript, run through `osascript`:

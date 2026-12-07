@@ -449,7 +449,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Test Notification", action: #selector(test), keyEquivalent: "t").target = self
+        // Developer-only; enable per machine: defaults write local.outlook-notifier ShowTestNotification -bool YES
+        if UserDefaults.standard.bool(forKey: "ShowTestNotification") {
+            menu.addItem(withTitle: "Test Notification", action: #selector(test), keyEquivalent: "t").target = self
+        }
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
