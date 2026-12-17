@@ -13,6 +13,15 @@ struct Meeting {
     let location: String?
     let joinURL: URL?
     let isAllDay: Bool
+    var source: MeetingSource = .none
+}
+
+/// Where a meeting came from; used by Dismiss to also dismiss Outlook's own reminder.
+enum MeetingSource {
+    case none                                            // test banner, or no Outlook reminder to dismiss
+    case legacyEvent(id: String)                         // non-recurring event, incl. a moved occurrence
+    case legacyOccurrence(seriesID: String, start: Date) // occurrence computed from a recurring series
+    case graph(id: String)                               // Microsoft Graph event (occurrence) id
 }
 
 // MARK: - Outlook (classic, AppleScript)
@@ -61,7 +70,16 @@ tell application "Microsoft Outlook"
     repeat with c in (every calendar whose name is "\#(calendarName)")
         set evs to (every calendar event of c whose is recurring is false and start time >= t0 and start time <= t1)
         repeat with e in evs
-            set out to out & my safe(id of e) & fs & my fmt(start time of e) & fs & my safe(all day flag of e) & fs & my safe(subject of e) & fs & my safe(location of e) & fs & my bodyText(e) & rs
+            -- for an exception of a series: master id and original time, to keep the banner key stable
+            set mid to ""
+            set rid to ""
+            if is occurrence of e then
+                try
+                    set mid to (id of master of e) as string
+                    set rid to my fmt(recurrence id of e)
+                end try
+            end if
+            set out to out & my safe(id of e) & fs & my fmt(start time of e) & fs & my safe(all day flag of e) & fs & my safe(subject of e) & fs & my safe(location of e) & fs & my bodyText(e) & fs & mid & fs & rid & rs
         end repeat
         set exs to (every calendar event of c whose is occurrence is true and recurrence id >= t0 and recurrence id <= t1)
         repeat with e in exs
@@ -220,8 +238,15 @@ func fetchOutlookEvents() -> (events: [Meeting], movedKeys: Set<String>, error: 
             continue
         }
         guard f.count >= 6, let start = scriptDateFormat.date(from: f[1]) else { continue }
-        result.append(Meeting(key: "\(f[0])|\(start.timeIntervalSince1970)", title: f[3].isEmpty ? "(No title)" : f[3],
-                              start: start, location: f[4], joinURL: joinLink(in: f[4] + "\n" + f[5]), isAllDay: f[2] == "true"))
+        // An exception of a series gets the same key as the computed occurrence it replaces
+        // (series id + original time), so e.g. dismissing an occurrence doesn't re-show its banner.
+        var key = "\(f[0])|\(start.timeIntervalSince1970)"
+        if f.count >= 8, !f[6].isEmpty, let original = scriptDateFormat.date(from: f[7]) {
+            key = "\(f[6])|\(original.timeIntervalSince1970)"
+        }
+        result.append(Meeting(key: key, title: f[3].isEmpty ? "(No title)" : f[3],
+                              start: start, location: f[4], joinURL: joinLink(in: f[4] + "\n" + f[5]), isAllDay: f[2] == "true",
+                              source: .legacyEvent(id: f[0])))
     }
     return (result, moved, nil)
 }
@@ -304,7 +329,8 @@ struct Series {
     func meetings(from lo: Date, to hi: Date) -> [Meeting] {
         occurrences(from: lo, to: hi).map {
             Meeting(key: "\(id)|\($0.timeIntervalSince1970)", title: title.isEmpty ? "(No title)" : title,
-                    start: $0, location: location, joinURL: joinURL, isAllDay: isAllDay)
+                    start: $0, location: location, joinURL: joinURL, isAllDay: isAllDay,
+                    source: .legacyOccurrence(seriesID: id, start: $0))
         }
     }
 }
@@ -341,6 +367,46 @@ func fetchSeries() -> (series: [Series], error: String?) {
         byID[s.id] = s
     }
     return (Array(byID.values), nil)
+}
+
+/// Dismisses Outlook's own reminder for a meeting. Returns an error message, or nil on success.
+/// Legacy Outlook has no dismiss command, so the reminder is turned off on the event. For an occurrence
+/// of a recurring series, `get occurrence of` first creates an exception for just that occurrence,
+/// so the rest of the series keeps its reminders.
+func dismissOutlookReminder(_ source: MeetingSource) async -> String? {
+    switch source {
+    case .none:
+        return nil
+    case .legacyEvent(let id):
+        guard Int(id) != nil else { return nil }
+        return runOutlookScript("tell application \"Microsoft Outlook\" to set has reminder of calendar event id \(id) to false").error
+    case .legacyOccurrence(let seriesID, let start):
+        guard Int(seriesID) != nil else { return nil }
+        let c = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: start)
+        // Date built from components: parsing a date string would depend on the Mac's locale
+        return runOutlookScript("""
+        tell application "Microsoft Outlook"
+            set m to calendar event id \(seriesID)
+            if has reminder of m then
+                set d to current date
+                set day of d to 1
+                set year of d to \(c.year!)
+                set month of d to \(c.month!)
+                set day of d to \(c.day!)
+                set time of d to \(c.hour! * 3600 + c.minute! * 60 + c.second!)
+                set occ to get occurrence of m at d
+                if occ is not missing value then set has reminder of occ to false
+            end if
+        end tell
+        """).error
+    case .graph(let id):
+        do {
+            try await GraphClient.shared.dismissReminder(eventID: id)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
 }
 
 struct BannerView: View {
@@ -410,6 +476,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var cache: [Meeting] = []
     var lastError: String?
     var shown = Set<String>()
+    // Meetings whose banner was dismissed or joined (key → start), persisted so that
+    // a restart doesn't show their banner again
+    var handled = UserDefaults.standard.dictionary(forKey: "HandledMeetings") as? [String: Date] ?? [:]
+
+    func markHandled(_ m: Meeting) {
+        handled = handled.filter { $0.value > Date() - 24 * 3600 }  // forget past meetings
+        handled[m.key] = m.start
+        UserDefaults.standard.set(handled, forKey: "HandledMeetings")
+    }
     var panels: [OverlayPanel] = []
     var current: Meeting?
     var statusItem: NSStatusItem!
@@ -505,6 +580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         label("Next 24 hours")
         if let e = lastError { label(e) }
+        if let e = dismissError { label(e) }
         let now = Date()
         let upcoming = cache.filter { $0.start >= now }
         if upcoming.isEmpty && lastError == nil { label("No events") }
@@ -556,6 +632,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    var dismissError: String?   // last failure to dismiss Outlook's own reminder, shown in the menu
+
+    func dismissInOutlook(_ m: Meeting) {
+        Task {
+            dismissError = await dismissOutlookReminder(m.source).map { "Couldn't dismiss Outlook reminder: \($0)" }
+        }
+    }
+
     var settingsWindow: NSWindow?
 
     @objc func openSettings() {
@@ -593,7 +677,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard current == nil else { return }
         let now = Date()
         let next = cache.first {
-            !$0.isAllDay && !shown.contains($0.key) && $0.start <= now + leadTime && $0.start >= now - lateGrace
+            !$0.isAllDay && !shown.contains($0.key) && handled[$0.key] == nil
+                && $0.start <= now + leadTime && $0.start >= now - lateGrace
         }
         if let m = next { shown.insert(m.key); present(m); NSSound(named: "Glass")?.play() }
     }
@@ -614,9 +699,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             p.isReleasedWhenClosed = false
             p.contentView = NSHostingView(rootView: BannerView(
                 meeting: m,
-                onJoin: { [weak self] in if let u = m.joinURL { NSWorkspace.shared.open(u) }; self?.dismiss() },
+                onJoin: { [weak self] in
+                    if let u = m.joinURL { NSWorkspace.shared.open(u) }
+                    self?.dismiss()
+                    self?.markHandled(m)
+                    self?.dismissInOutlook(m)
+                },
                 onSnooze: { [weak self] in self?.snooze(m, until: $0) },
-                onDismiss: { [weak self] in self?.dismiss() }))
+                onDismiss: { [weak self] in self?.dismiss(); self?.markHandled(m); self?.dismissInOutlook(m) }))
             p.orderFrontRegardless()
             panels.append(p)
         }

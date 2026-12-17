@@ -4,9 +4,9 @@ A small macOS menu-bar app that shows upcoming Microsoft Outlook meetings as a y
 
 - The banner appears 15 min before a meeting starts, with a sound and a live countdown. In the last minute before the start it pulses between yellow and red. It still appears for a meeting that started up to 5 min ago.
 - Banner buttons:
-  - **Join**: opens the Teams, Zoom, Meet or Webex link, if the meeting has one.
+  - **Join**: opens the Teams, Zoom, Meet or Webex link, if the meeting has one, and dismisses Outlook's own reminder like Dismiss does.
   - **Snooze**: 5 min, 15 min, or until 2 min before the start.
-  - **Dismiss**: closes the banner.
+  - **Dismiss**: closes the banner and also dismisses Outlook's own reminder for that meeting, in every Outlook client.
 - The menu-bar bell lists the meetings in the next 24 hours. Clicking a meeting that has a video icon opens its join link.
 
 ## Requirements
@@ -36,11 +36,13 @@ New Outlook mode needs an app registration in your organization's Microsoft Entr
    - Name: `Outlook Notifier`
    - Supported account types: **Accounts in this organizational directory only** (single tenant).
    - Redirect URI: platform **Public client/native (mobile & desktop)**, value `outlooknotifier://auth`
-2. **API permissions** → Add a permission → Microsoft Graph → **Delegated permissions** → `Calendars.Read`. Keep the default `User.Read`. (`offline_access` is requested at sign-in and needs no entry here.)
+2. **API permissions** → Add a permission → Microsoft Graph → **Delegated permissions** → `Calendars.ReadWrite`. Keep the default `User.Read`. (`offline_access` is requested at sign-in and needs no entry here.)
 3. If users aren't allowed to consent to apps themselves, click **Grant admin consent for** *(your organization)*.
 4. From the app's **Overview** page, give the **Application (client) ID** and the **Directory (tenant) ID** to the users. Each user enters them in the app under **Settings…**.
 
-No client secret or certificate is needed. The app only gets read access to the signed-in user's own calendar.
+No client secret or certificate is needed. The app only accesses the signed-in user's own calendar. It needs write access solely so that **Dismiss** and **Join** can dismiss Outlook's reminder; it never changes meetings otherwise.
+
+Organizations that set up an earlier version with `Calendars.Read` need to switch the permission to `Calendars.ReadWrite` (and grant consent again); users are then asked to sign in again.
 
 ## How up to date it is
 
@@ -56,6 +58,7 @@ No client secret or certificate is needed. The app only gets read access to the 
   - Declined meetings aren't filtered out.
   - Recurring meetings organized in another time zone may show at the wrong time around midnight or daylight-saving changes.
 - All-day events are listed in the menu but don't trigger a banner.
-- Outlook's own reminder still pops up as well; you can turn it off in Outlook.
+- Outlook's own reminder still pops up as well. **Dismiss** and **Join** in the banner close it; Snooze doesn't. To get only the app's banner, turn off calendar reminders in Outlook's settings.
+- In Legacy Outlook, Dismiss and Join turn the reminder off for that meeting. For a recurring meeting this saves a change to that one occurrence in your calendar; the other occurrences keep their reminders.
 
 Building from source and releasing: see [DEVELOPMENT.md](DEVELOPMENT.md).

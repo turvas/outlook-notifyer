@@ -17,7 +17,8 @@ let builtInGraphTenantID = "organizations"   // any work/school account; or the 
 
 let graphRedirectScheme = "outlooknotifier"
 let graphRedirectURI = "\(graphRedirectScheme)://auth"
-let graphScopes = "Calendars.Read offline_access"
+// ReadWrite is needed only to dismiss Outlook's own reminder from the banner's Dismiss button
+let graphScopes = "Calendars.ReadWrite offline_access"
 
 var graphClientID: String { UserDefaults.standard.string(forKey: "GraphClientID") ?? builtInGraphClientID }
 var graphTenantID: String { UserDefaults.standard.string(forKey: "GraphTenantID") ?? builtInGraphTenantID }
@@ -125,7 +126,7 @@ actor GraphClient {
         comps.queryItems = [
             URLQueryItem(name: "startDateTime", value: iso.string(from: from)),
             URLQueryItem(name: "endDateTime", value: iso.string(from: to)),
-            URLQueryItem(name: "$select", value: "id,subject,start,isAllDay,isCancelled,location,onlineMeeting,body,responseStatus"),
+            URLQueryItem(name: "$select", value: "id,subject,start,isAllDay,isCancelled,isReminderOn,location,onlineMeeting,body,responseStatus"),
             URLQueryItem(name: "$orderby", value: "start/dateTime"),
             URLQueryItem(name: "$top", value: "50"),
         ]
@@ -141,7 +142,7 @@ actor GraphClient {
             struct OnlineMeeting: Decodable { let joinUrl: String? }
             struct Body: Decodable { let content: String? }
             struct Response: Decodable { let response: String? }
-            let id: String, subject: String?, start: DateTime, isAllDay: Bool, isCancelled: Bool
+            let id: String, subject: String?, start: DateTime, isAllDay: Bool, isCancelled: Bool, isReminderOn: Bool?
             let location: Location?, onlineMeeting: OnlineMeeting?, body: Body?, responseStatus: Response?
         }
         // Times come back in UTC because of the Prefer header, e.g. "2026-12-07T10:30:00.0000000"
@@ -168,11 +169,25 @@ actor GraphClient {
                 let join = e.onlineMeeting?.joinUrl.flatMap(URL.init(string:))
                     ?? joinLink(in: location + "\n" + (e.body?.content ?? ""))
                 result.append(Meeting(key: "graph|\(e.id)", title: (e.subject ?? "").isEmpty ? "(No title)" : e.subject!,
-                                      start: start, location: location, joinURL: join, isAllDay: e.isAllDay))
+                                      start: start, location: location, joinURL: join, isAllDay: e.isAllDay,
+                                      source: e.isReminderOn == true ? .graph(id: e.id) : .none))
             }
             next = page.nextLink.flatMap(URL.init(string:))
         }
         return result
+    }
+
+    /// Dismisses Outlook's reminder for one event (or occurrence) in every Outlook client.
+    func dismissReminder(eventID: String) async throws {
+        let token = try await validAccessToken()
+        let id = eventID.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_.=~"))) ?? eventID
+        var req = URLRequest(url: URL(string: "https://graph.microsoft.com/v1.0/me/events/\(id)/dismissReminder")!)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 { accessToken = nil }
+        guard (200...299).contains(status) else { throw GraphError.failed("dismissing reminder failed (HTTP \(status))") }
     }
 }
 

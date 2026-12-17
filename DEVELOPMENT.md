@@ -43,7 +43,9 @@ The app reads Outlook's local calendar via AppleScript, run through `osascript`:
 - **Recurring series rules** are read every 15 min (`seriesRefresh`), because that read is slow (~12 s). Outlook only returns the first meeting of each series, so the app works out the upcoming dates itself from the series rule. It also skips the dates listed as removed in the series' iCalendar data (EXDATE).
 - **New Outlook detection:** before each read the app checks Outlook's `IsRunningNewOutlook` setting via `/usr/bin/defaults`. New Outlook still answers AppleScript, but from a stale local database, so in that mode the app uses Microsoft Graph instead (see below). `defaults` reads Outlook's sandboxed preferences without triggering macOS's "access data from other apps" prompt.
 
-Outlook's `get occurrence of` command is deliberately not used: it creates an exception (a modified copy of the meeting) in the calendar.
+Outlook's `get occurrence of` command is not used for reading, because it creates an exception (a modified copy of the meeting) in the calendar.
+
+**Dismiss/Join → Outlook's reminder (Legacy):** AppleScript has no dismiss command, so the banner's Dismiss and Join buttons set `has reminder` to false (`dismissOutlookReminder`). For a one-off event that's done on the event itself. For an occurrence of a series it uses `get occurrence of` to create an exception for just that occurrence, then turns its reminder off; the series keeps its reminder. Outlook's reminder window picks up the change within about 5–30 s. On the next refresh the exception is read back as a one-off event, but keeps the occurrence's banner key (series id + original time), so its banner isn't shown again.
 
 ## Microsoft Graph (New Outlook)
 
@@ -52,6 +54,7 @@ When Outlook runs in New Outlook mode, the app reads the calendar from Microsoft
 - **Sign-in:** OAuth 2.0 authorization code flow with PKCE, opened in the default browser via `ASWebAuthenticationSession`, so an existing Microsoft 365 browser session is reused. The app is a public client and has no secret.
 - **Tokens:** the refresh token is stored in the login Keychain (service `local.outlook-notifier`). Access tokens are kept in memory only. If the refresh token expires or is revoked, the menu asks you to sign in again.
 - **Data:** `GET /me/calendarView` for the next 24 hours on the default calendar, every 60 s. Graph expands recurring meetings itself. Cancelled and declined meetings are skipped. The join link comes from `onlineMeeting.joinUrl`, falling back to links in the location and body.
+- **Dismiss/Join:** `POST /me/events/{id}/dismissReminder` for events with `isReminderOn`, which dismisses the reminder in every Outlook client. This is why the app requests `Calendars.ReadWrite`; it's the only write the app does. With a login made under `Calendars.Read`, the token refresh fails and the user is asked to sign in again (and consent).
 - Outlook doesn't need to be running in this mode.
 
 ### Configuring the client ID

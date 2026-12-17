@@ -35,7 +35,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Platform: Public client/native (mobile & desktop)")
                     Text("Redirect URI: \(graphRedirectURI)")
-                    Text("Delegated permission: Microsoft Graph → Calendars.Read")
+                    Text("Delegated permission: Microsoft Graph → Calendars.ReadWrite")
                 }
                 .font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(4)
             }
