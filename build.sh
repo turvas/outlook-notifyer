@@ -5,8 +5,9 @@ VERSION="${VERSION:-0.0.0-dev}"   # set by the release workflow from the git tag
 cd "$(dirname "$0")"
 swift build -c release
 APP=OutlookNotifier.app
-rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS"
+rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/OutlookNotifier "$APP/Contents/MacOS/"
+cp Icon/AppIcon.icns "$APP/Contents/Resources/"   # regenerate with Icon/make-icon.sh
 cat > "$APP/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -15,6 +16,7 @@ cat > "$APP/Contents/Info.plist" <<PL
   <key>CFBundleName</key><string>OutlookNotifier</string>
   <key>CFBundleExecutable</key><string>OutlookNotifier</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>

@@ -20,6 +20,12 @@ Launch the app with `open` as shown above. Running it with `swift run` or from X
 
 The whole app is in `Sources/OutlookNotifier/main.swift`. `build.sh` compiles it with SwiftPM, assembles `OutlookNotifier.app` with an Info.plist, and signs it ad hoc. The app version comes from the `VERSION` environment variable (default `0.0.0-dev`).
 
+## App icon
+
+The icon (yellow bell on a blue calendar) is drawn in code by `Icon/make-icon.swift`. `build.sh` copies the generated `Icon/AppIcon.icns` into the app. After changing the drawing, run `Icon/make-icon.sh` to regenerate the `.icns` and commit it.
+
+The artwork fills the whole square; macOS cuts it to its rounded-square shape. Artwork that doesn't fill the square is shown shrunk on a grey tile on macOS 26. The bell is drawn by hand, because Apple's SF Symbols license doesn't allow using symbols in app icons.
+
 ## Test notification
 
 The menu can show a **Test Notification** item, which displays a banner for a fake meeting that starts 3 minutes after you click. You can use it to check the banner on every display, the yellow↔red pulse in the last minute, and the red background once the meeting starts.
